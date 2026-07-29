@@ -7,9 +7,9 @@ from typing import Optional
 
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QLabel, QSlider, QGroupBox, QFormLayout,
-    QSpinBox,
+    QSpinBox, QApplication,
 )
 
 from config.settings import settings
@@ -20,6 +20,19 @@ from logger.csv_logger import CsvLogger
 from plot.realtime_plot import RealtimePlotWidget
 
 logger = logging.getLogger(__name__)
+
+# 0% = 1100us, 100% = 1940us, quy đổi tuyến tính
+THROTTLE_PWM_MIN = 1100
+THROTTLE_PWM_MAX = 1940
+THROTTLE_PERCENT_PRESETS = [
+    33, 35, 37, 39, 42, 45, 48, 51, 54, 57, 60,
+    63, 66, 69, 72, 75, 78, 81, 84, 87, 90, 100,
+]
+
+
+def percent_to_pwm(percent: float) -> int:
+    span = THROTTLE_PWM_MAX - THROTTLE_PWM_MIN
+    return round(THROTTLE_PWM_MIN + (percent / 100.0) * span)
 
 
 class MainWindow(QMainWindow):
@@ -37,6 +50,23 @@ class MainWindow(QMainWindow):
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(int(1000 / settings.telemetry.sample_rate_hz))
         self._update_timer.timeout.connect(self._on_update_tick)
+
+        # Step-test tự động: danh sách (pwm_us, thời gian giữ (s))
+        self._step_sequence = [
+            (1000, 3),
+            (1100, 5),
+            (1300, 5),
+            (1500, 5),
+            (1700, 5),
+            (1940, 5),
+            (1000, 0),
+        ]
+        self._step_index = -1
+        self._step_remaining_ms = 0
+        self._sequence_running = False
+        self._sequence_timer = QTimer(self)
+        self._sequence_timer.setInterval(100)  # tick mỗi 100ms để đếm ngược mượt
+        self._sequence_timer.timeout.connect(self._on_sequence_tick)
 
         self._build_ui()
 
@@ -81,6 +111,23 @@ class MainWindow(QMainWindow):
         pwm_form.addRow("Nhập tay:", self.pwm_spinbox)
         control_layout.addWidget(pwm_group)
 
+        throttle_group = QGroupBox("Ga nhanh (%)")
+        throttle_grid = QGridLayout(throttle_group)
+        self.throttle_buttons = []
+        columns = 4
+        for i, percent in enumerate(THROTTLE_PERCENT_PRESETS):
+            pwm_value = percent_to_pwm(percent)
+            btn = QPushButton(f"{percent}%")
+            btn.setEnabled(False)
+            btn.setToolTip(f"{pwm_value}µs")
+            btn.clicked.connect(
+                lambda checked=False, p=pwm_value: self._on_throttle_preset_clicked(p)
+            )
+            self.throttle_buttons.append(btn)
+            row, col = divmod(i, columns)
+            throttle_grid.addWidget(btn, row, col)
+        control_layout.addWidget(throttle_group)
+
         telemetry_group = QGroupBox("Telemetry")
         telemetry_form = QFormLayout(telemetry_group)
         self.rpm_label = QLabel("--")
@@ -90,6 +137,27 @@ class MainWindow(QMainWindow):
         telemetry_form.addRow("Voltage:", self.voltage_label)
         telemetry_form.addRow("Current:", self.current_label)
         control_layout.addWidget(telemetry_group)
+
+        step_group = QGroupBox("Step Test (tự động)")
+        step_layout = QVBoxLayout(step_group)
+
+        self.sequence_btn = QPushButton("Bắt đầu Step Test")
+        self.sequence_btn.setEnabled(False)
+        self.sequence_btn.clicked.connect(self._on_toggle_sequence)
+        step_layout.addWidget(self.sequence_btn)
+
+        self.sequence_status_label = QLabel("Chưa chạy")
+        step_layout.addWidget(self.sequence_status_label)
+
+        self.sequence_countdown_label = QLabel("--")
+        font = self.sequence_countdown_label.font()
+        font.setPointSize(font.pointSize() + 6)
+        font.setBold(True)
+        self.sequence_countdown_label.setFont(font)
+        self.sequence_countdown_label.setAlignment(Qt.AlignCenter)
+        step_layout.addWidget(self.sequence_countdown_label)
+
+        control_layout.addWidget(step_group)
 
         self.start_btn = QPushButton("Bắt đầu ghi log")
         self.start_btn.setCheckable(True)
@@ -123,8 +191,11 @@ class MainWindow(QMainWindow):
             self.disconnect_btn.setEnabled(True)
             self.pwm_slider.setEnabled(True)
             self.pwm_spinbox.setEnabled(True)
+            for btn in self.throttle_buttons:
+                btn.setEnabled(True)
             self.start_btn.setEnabled(True)
             self.stop_btn.setEnabled(True)
+            self.sequence_btn.setEnabled(True)
             self._update_timer.start()
         except Exception as exc:
             logger.exception("Kết nối thất bại")
@@ -132,6 +203,7 @@ class MainWindow(QMainWindow):
 
     def _on_disconnect_clicked(self) -> None:
         self._update_timer.stop()
+        self._stop_sequence(reason="Đã ngắt kết nối")
 
         if self._is_logging:
             self._csv_logger.stop()
@@ -165,6 +237,9 @@ class MainWindow(QMainWindow):
         self.pwm_spinbox.setEnabled(False)
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(False)
+        self.sequence_btn.setEnabled(False)
+        for btn in self.throttle_buttons:
+            btn.setEnabled(False)
 
     def _on_pwm_slider_changed(self, value: int) -> None:
         self.pwm_spinbox.blockSignals(True)
@@ -186,6 +261,17 @@ class MainWindow(QMainWindow):
             except PwmOutOfRangeError as exc:
                 logger.warning("PWM ngoài khoảng: %s", exc)
 
+    def _on_throttle_preset_clicked(self, pwm_value: int) -> None:
+        if self._sequence_running:
+            return  # tránh xung đột PWM khi Step Test đang tự chạy
+        self.pwm_slider.blockSignals(True)
+        self.pwm_slider.setValue(pwm_value)
+        self.pwm_slider.blockSignals(False)
+        self.pwm_spinbox.blockSignals(True)
+        self.pwm_spinbox.setValue(pwm_value)
+        self.pwm_spinbox.blockSignals(False)
+        self._apply_pwm(pwm_value)
+
     def _on_toggle_logging(self, checked: bool) -> None:
         self._is_logging = checked
         if checked:
@@ -196,12 +282,72 @@ class MainWindow(QMainWindow):
             self.start_btn.setText("Bắt đầu ghi log")
 
     def _on_stop_clicked(self) -> None:
+        self._stop_sequence(reason="Đã STOP khẩn cấp")
         if self._actuator is not None:
             self._actuator.stop()
             self._actuator.release()
             idle = settings.actuator.pwm_idle
             self.pwm_slider.setValue(idle)
             self.pwm_spinbox.setValue(idle)
+
+    def _on_toggle_sequence(self) -> None:
+        if self._sequence_running:
+            self._stop_sequence(reason="Đã dừng thủ công")
+        else:
+            self._start_sequence()
+
+    def _start_sequence(self) -> None:
+        if not self._step_sequence:
+            return
+        self._sequence_running = True
+        self.sequence_btn.setText("Dừng Step Test")
+        # Khoá chỉnh PWM tay trong lúc chạy sequence để tránh xung đột
+        self.pwm_slider.setEnabled(False)
+        self.pwm_spinbox.setEnabled(False)
+        self._step_index = -1
+        self._advance_step()
+        self._sequence_timer.start()
+
+    def _stop_sequence(self, reason: str = "") -> None:
+        if not self._sequence_running and self._step_index == -1:
+            return
+        self._sequence_running = False
+        self._sequence_timer.stop()
+        self._step_index = -1
+        self.sequence_btn.setText("Bắt đầu Step Test")
+        self.sequence_countdown_label.setText("--")
+        self.sequence_status_label.setText(reason or "Chưa chạy")
+        self.pwm_slider.setEnabled(self._actuator is not None)
+        self.pwm_spinbox.setEnabled(self._actuator is not None)
+
+    def _advance_step(self) -> None:
+        self._step_index += 1
+        if self._step_index >= len(self._step_sequence):
+            self._stop_sequence(reason="Hoàn tất Step Test")
+            QApplication.beep()
+            return
+
+        pwm_value, hold_seconds = self._step_sequence[self._step_index]
+        self._step_remaining_ms = hold_seconds * 1000
+        self._apply_pwm(pwm_value)
+        self.pwm_slider.blockSignals(True)
+        self.pwm_slider.setValue(pwm_value)
+        self.pwm_slider.blockSignals(False)
+        self.pwm_spinbox.blockSignals(True)
+        self.pwm_spinbox.setValue(pwm_value)
+        self.pwm_spinbox.blockSignals(False)
+
+        self.sequence_status_label.setText(
+            f"Bước {self._step_index + 1}/{len(self._step_sequence)} — PWM {pwm_value}µs"
+        )
+        QApplication.beep()
+
+    def _on_sequence_tick(self) -> None:
+        self._step_remaining_ms -= self._sequence_timer.interval()
+        if self._step_remaining_ms <= 0:
+            self._advance_step()
+        else:
+            self.sequence_countdown_label.setText(f"{self._step_remaining_ms / 1000:.1f}s")
 
     def _on_update_tick(self) -> None:
         if self._telemetry is None:

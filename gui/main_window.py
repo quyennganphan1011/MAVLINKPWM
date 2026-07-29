@@ -5,11 +5,11 @@ Giao diện chính cho motor-test bench.
 import logging
 from typing import Optional
 
-from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtCore import QTimer, Qt, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QLabel, QSlider, QGroupBox, QFormLayout,
-    QSpinBox, QApplication,
+    QSpinBox, QApplication, QTextEdit,
 )
 
 from config.settings import settings
@@ -33,6 +33,25 @@ THROTTLE_PERCENT_PRESETS = [
 def percent_to_pwm(percent: float) -> int:
     span = THROTTLE_PWM_MAX - THROTTLE_PWM_MIN
     return round(THROTTLE_PWM_MIN + (percent / 100.0) * span)
+
+
+# Ngưỡng dòng an toàn cho X6SE (Imax datasheet = 60A/3s) — chừa buffer để tự cắt trước khi chạm max
+CURRENT_WARNING_A = 50.0
+CURRENT_CUTOFF_A = 58.0
+
+
+class MessageScanThread(QThread):
+    """Chạy debug_dump_message_types trong thread riêng để không đứng GUI."""
+    finished_scan = pyqtSignal(list)
+
+    def __init__(self, telemetry: TelemetryReader, duration_s: float = 5.0, parent=None):
+        super().__init__(parent)
+        self._telemetry = telemetry
+        self._duration_s = duration_s
+
+    def run(self) -> None:
+        result = self._telemetry.debug_dump_message_types(duration_s=self._duration_s)
+        self.finished_scan.emit(result)
 
 
 class MainWindow(QMainWindow):
@@ -67,6 +86,9 @@ class MainWindow(QMainWindow):
         self._sequence_timer = QTimer(self)
         self._sequence_timer.setInterval(100)  # tick mỗi 100ms để đếm ngược mượt
         self._sequence_timer.timeout.connect(self._on_sequence_tick)
+
+        self._overcurrent_tripped = False
+        self._scan_thread: Optional[MessageScanThread] = None
 
         self._build_ui()
 
@@ -138,6 +160,20 @@ class MainWindow(QMainWindow):
         telemetry_form.addRow("Current:", self.current_label)
         control_layout.addWidget(telemetry_group)
 
+        debug_group = QGroupBox("Debug")
+        debug_layout = QVBoxLayout(debug_group)
+        self.debug_scan_btn = QPushButton("Xem loại message (5s)")
+        self.debug_scan_btn.setEnabled(False)
+        self.debug_scan_btn.clicked.connect(self._on_debug_scan_clicked)
+        debug_layout.addWidget(self.debug_scan_btn)
+
+        self.debug_output = QTextEdit()
+        self.debug_output.setReadOnly(True)
+        self.debug_output.setMaximumHeight(100)
+        self.debug_output.setPlaceholderText("Bấm nút trên để xem các loại MAVLink message Pixhawk đang gửi về...")
+        debug_layout.addWidget(self.debug_output)
+        control_layout.addWidget(debug_group)
+
         step_group = QGroupBox("Step Test (tự động)")
         step_layout = QVBoxLayout(step_group)
 
@@ -196,6 +232,7 @@ class MainWindow(QMainWindow):
             self.start_btn.setEnabled(True)
             self.stop_btn.setEnabled(True)
             self.sequence_btn.setEnabled(True)
+            self.debug_scan_btn.setEnabled(True)
             self._update_timer.start()
         except Exception as exc:
             logger.exception("Kết nối thất bại")
@@ -238,6 +275,7 @@ class MainWindow(QMainWindow):
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(False)
         self.sequence_btn.setEnabled(False)
+        self.debug_scan_btn.setEnabled(False)
         for btn in self.throttle_buttons:
             btn.setEnabled(False)
 
@@ -281,6 +319,25 @@ class MainWindow(QMainWindow):
             self._csv_logger.stop()
             self.start_btn.setText("Bắt đầu ghi log")
 
+    def _trigger_overcurrent_cutoff(self, current_value: float) -> None:
+        self._overcurrent_tripped = True
+        logger.warning("AUTO-CUTOFF: current %.2fA vượt ngưỡng %.1fA", current_value, CURRENT_CUTOFF_A)
+        self._stop_sequence(reason=f"TỰ ĐỘNG DỪNG — Current {current_value:.1f}A vượt ngưỡng")
+        if self._actuator is not None:
+            self._actuator.stop()
+            self._actuator.release()
+            idle = settings.actuator.pwm_idle
+            self.pwm_slider.blockSignals(True)
+            self.pwm_slider.setValue(idle)
+            self.pwm_slider.blockSignals(False)
+            self.pwm_spinbox.blockSignals(True)
+            self.pwm_spinbox.setValue(idle)
+            self.pwm_spinbox.blockSignals(False)
+        self.status_label.setText(
+            f"Trạng thái: TỰ ĐỘNG DỪNG — Current {current_value:.1f}A vượt {CURRENT_CUTOFF_A:.0f}A"
+        )
+        QApplication.beep()
+
     def _on_stop_clicked(self) -> None:
         self._stop_sequence(reason="Đã STOP khẩn cấp")
         if self._actuator is not None:
@@ -289,6 +346,23 @@ class MainWindow(QMainWindow):
             idle = settings.actuator.pwm_idle
             self.pwm_slider.setValue(idle)
             self.pwm_spinbox.setValue(idle)
+
+    def _on_debug_scan_clicked(self) -> None:
+        if self._telemetry is None or self._scan_thread is not None:
+            return
+        self.debug_scan_btn.setEnabled(False)
+        self.debug_output.setPlainText("Đang quét message trong 5 giây...")
+        self._scan_thread = MessageScanThread(self._telemetry, duration_s=5.0, parent=self)
+        self._scan_thread.finished_scan.connect(self._on_debug_scan_finished)
+        self._scan_thread.start()
+
+    def _on_debug_scan_finished(self, message_types: list) -> None:
+        if message_types:
+            self.debug_output.setPlainText("\n".join(message_types))
+        else:
+            self.debug_output.setPlainText("(Không nhận được message nào trong 5s)")
+        self.debug_scan_btn.setEnabled(self._telemetry is not None)
+        self._scan_thread = None
 
     def _on_toggle_sequence(self) -> None:
         if self._sequence_running:
@@ -357,6 +431,17 @@ class MainWindow(QMainWindow):
         self.rpm_label.setText(f"{snap.rpm:.0f}" if snap.rpm is not None else "--")
         self.voltage_label.setText(f"{snap.voltage:.2f} V" if snap.voltage is not None else "--")
         self.current_label.setText(f"{snap.current:.2f} A" if snap.current is not None else "--")
+
+        if snap.current is not None and snap.current >= CURRENT_CUTOFF_A:
+            self.current_label.setStyleSheet("color: red; font-weight: bold;")
+            if not self._overcurrent_tripped:
+                self._trigger_overcurrent_cutoff(snap.current)
+        elif snap.current is not None and snap.current >= CURRENT_WARNING_A:
+            self.current_label.setStyleSheet("color: #cc7a00; font-weight: bold;")
+            self._overcurrent_tripped = False
+        else:
+            self.current_label.setStyleSheet("")
+            self._overcurrent_tripped = False
 
         self.plot_widget.append_point(rpm=snap.rpm, voltage=snap.voltage, current=snap.current)
 

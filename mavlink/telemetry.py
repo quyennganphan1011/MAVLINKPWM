@@ -93,7 +93,7 @@ class TelemetryReader:
             self._snapshot.voltage = voltage
             self._snapshot.current = current
 
-    def debug_dump_message_types(self, duration_s: float = 5.0) -> None:
+    def debug_dump_message_types(self, duration_s: float = 5.0) -> list:
         mav = self._connection.get_mav_connection()
         seen = set()
         end_time = time.time() + duration_s
@@ -103,3 +103,4 @@ class TelemetryReader:
                 seen.add(msg.get_type())
                 logger.info("Message type seen: %s", msg.get_type())
             time.sleep(0.01)
+        return sorted(seen)
